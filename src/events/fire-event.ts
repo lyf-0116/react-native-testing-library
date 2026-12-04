@@ -69,12 +69,7 @@ async function fireEventInternal(instance: TestInstance, options: FireEventOptio
     return;
   }
 
-  let returnValue;
-  await act(() => {
-    returnValue = handler(...data);
-  });
-
-  return returnValue;
+  return await act(() => handler(...data));
 }
 
 export { fireEvent };

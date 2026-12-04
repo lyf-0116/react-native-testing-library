@@ -42,62 +42,88 @@ function waitForInternal<T>(
     let promiseStatus = 'idle';
 
     let overallTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
-    const cleanupQueueCallback = () => finalizeWaitFor({ rejectOnAbort: true });
-
     const fakeTimersType = getJestFakeTimersType();
 
+    // Resolved once the fake-timer polling loop has actually exited. The cleanup
+    // callback awaits it so `cleanup()` does not return while an in-flight loop
+    // is still advancing the fake clock.
+    let resolveFakeLoopFinished: () => void = () => {};
+    const fakeLoopFinished = new Promise<void>((resolve) => {
+      resolveFakeLoopFinished = resolve;
+    });
+
+    const cleanupQueueCallback = (): Promise<void> | void => {
+      finalizeWaitFor({ rejectOnAbort: true });
+      return fakeTimersType ? fakeLoopFinished : undefined;
+    };
+
+    addToCleanupQueue(cleanupQueueCallback);
+
     if (fakeTimersType) {
-      checkExpectation();
-      // this is a dangerous rule to disable because it could lead to an
-      // infinite loop. However, eslint isn't smart enough to know that we're
-      // setting finished inside `onDone` which will be called when we're done
-      // waiting or when we've timed out.
-      let fakeTimeRemaining = timeout;
-      while (!finished) {
-        if (!jestFakeTimersAreEnabled()) {
-          const error = new Error(
-            `Changed from using fake timers to real timers while using waitFor. This is not allowed and will result in very strange behavior. Please ensure you're awaiting all async things your test is doing before changing to real timers. For more info, please go to https://github.com/testing-library/dom-testing-library/issues/830`,
-          );
-          copyStackTraceIfNeeded(error, stackTraceError);
-          reject(error);
-          return;
-        }
-
-        // when fake timers are used we want to simulate the interval time passing
-        if (fakeTimeRemaining <= 0) {
-          handleTimeout();
-          return;
-        } else {
-          fakeTimeRemaining -= interval;
-        }
-
-        // we *could* (maybe should?) use `advanceTimersToNextTimer` but it's
-        // possible that could make this loop go on forever if someone is using
-        // third party code that's setting up recursive timers so rapidly that
-        // the user's timer's don't get a chance to resolve. So we'll advance
-        // by an interval instead. (We have a test for this case).
-        await act(() =>
-          fakeTimersType === 'modern'
-            ? jest.advanceTimersByTimeAsync(interval)
-            : jest.advanceTimersByTime(interval),
-        );
-
-        // It's really important that checkExpectation is run *before* we flush
-        // in-flight promises. To be honest, I'm not sure why, and I can't quite
-        // think of a way to reproduce the problem in a test, but I spent
-        // an entire day banging my head against a wall on this.
+      try {
         checkExpectation();
+        // this is a dangerous rule to disable because it could lead to an
+        // infinite loop. However, eslint isn't smart enough to know that we're
+        // setting finished inside `onDone` which will be called when we're done
+        // waiting or when we've timed out.
+        let fakeTimeRemaining = timeout;
+        while (!finished) {
+          if (!jestFakeTimersAreEnabled()) {
+            const error = new Error(
+              `Changed from using fake timers to real timers while using waitFor. This is not allowed and will result in very strange behavior. Please ensure you're awaiting all async things your test is doing before changing to real timers. For more info, please go to https://github.com/testing-library/dom-testing-library/issues/830`,
+            );
+            copyStackTraceIfNeeded(error, stackTraceError);
+            reject(error);
+            return;
+          }
 
-        // In this rare case, we *need* to wait for in-flight promises
-        // to resolve before continuing. We don't need to take advantage
-        // of parallelization so we're fine.
-        // https://stackoverflow.com/a/59243586/971592
-        await flushMicroTasks();
+          // when fake timers are used we want to simulate the interval time passing
+          if (fakeTimeRemaining <= 0) {
+            handleTimeout();
+            return;
+          } else {
+            fakeTimeRemaining -= interval;
+          }
+
+          // we *could* (maybe should?) use `advanceTimersToNextTimer` but it's
+          // possible that could make this loop go on forever if someone is using
+          // third party code that's setting up recursive timers so rapidly that
+          // the user's timer's don't get a chance to resolve. So we'll advance
+          // by an interval instead. (We have a test for this case).
+          await act(() =>
+            fakeTimersType === 'modern'
+              ? jest.advanceTimersByTimeAsync(interval)
+              : jest.advanceTimersByTime(interval),
+          );
+
+          // Cleanup aborted the wait while the clock advance was in flight. Do not
+          // run another expectation check or advance the clock again.
+          if (finished) {
+            return;
+          }
+
+          // It's really important that checkExpectation is run *before* we flush
+          // in-flight promises. To be honest, I'm not sure why, and I can't quite
+          // think of a way to reproduce the problem in a test, but I spent
+          // an entire day banging my head against a wall on this.
+          checkExpectation();
+
+          // In this rare case, we *need* to wait for in-flight promises
+          // to resolve before continuing. We don't need to take advantage
+          // of parallelization so we're fine.
+          // https://stackoverflow.com/a/59243586/971592
+          await flushMicroTasks();
+
+          if (finished) {
+            return;
+          }
+        }
+      } finally {
+        resolveFakeLoopFinished();
       }
     } else {
       overallTimeoutTimer = setTimeout(handleTimeout, timeout);
       intervalId = setInterval(checkRealTimersCallback, interval);
-      addToCleanupQueue(cleanupQueueCallback);
       checkExpectation();
     }
 

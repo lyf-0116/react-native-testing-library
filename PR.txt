@@ -1,0 +1,62 @@
+### Summary
+
+Fixes the bookkeeping mismatch between async event handlers, `act`, and Jest fake
+timers in `fireEvent` and `waitFor`.
+
+- `src/events/fire-event.ts`: `fireEventInternal` now returns
+  `await act(() => handler(...data))` instead of wrapping a block that only performs
+  `returnValue = handler(...data)`. The block callback returned `undefined`, so the
+  RNTL `act` wrapper (`_act`) only waited for `undefined`; the handler's returned
+  promise was tracked outside the `act` boundary. With this change `act` receives and
+  awaits the handler promise and flushes the React commits scheduled by the handler's
+  async continuations, so `await fireEvent.press(...)` no longer resolves while the
+  component still renders stale text. The named helpers (`fireEvent.press`, ...) keep
+  resolving to `undefined`; the generic `fireEvent` still resolves with the handler
+  return value.
+- `src/wait-for.ts`: the fake-timer branch now registers the same cleanup-queue
+  abort callback as the real-timer branch. On cleanup it finalizes the wait with
+  `waitFor was aborted by cleanup` (the existing abort error) and the fake polling
+  loop checks the `finished` flag after each awaited clock advance / microtask flush,
+  so an aborted loop performs no further expectation checks or `interval` clock
+  advances. The cleanup callback waits for the fake loop to actually exit
+  (`fakeLoopFinished`), so `cleanup()` — including the automatic `afterEach` cleanup
+  from `src/index.ts` — does not return while an in-flight wait is still pushing the
+  fake clock.
+- This stops an abandoned fake-timer `waitFor` from a previous test from continuing
+  to advance the clock and burning the next test's freshly scheduled `useEffect`
+  timers. The per-step advancement is unchanged (`interval` ms, default `50`), so a
+  handler-scheduled timer due at 50 ms runs on the first step and a timer due at
+  100 ms is not over-run.
+- Adds regression coverage in `src/__tests__/async-handler-timers.test.tsx`:
+  deferred async `onPress` commits before `fireEvent.press` resolves; handler return
+  value propagation; fake-timer `waitFor` aborted by `cleanup()` with the clear error
+  and stable expectation call count; cross-test isolation (a fire-and-forget fake
+  `waitFor` from test A no longer burns test B's 50 ms effect timer); and exact
+  50 ms step precision with handler-scheduled 50/100 ms timers.
+
+### Test plan
+
+- `yarn jest src/__tests__/async-handler-timers.test.tsx` — 6/6 pass (ran repeatedly).
+- `yarn test:ci` — full suite: 91 suites / 969 tests / 257 snapshots passed.
+- `yarn typecheck` — pass.
+- `yarn build:ts` — pass (declaration emit).
+- `yarn lint` (`eslint src`) — pass.
+- `yarn format:check` (`oxfmt`) — pass (521 files).
+- Regression check via temporary revert of the two source files to HEAD: the new
+  spec fails on the unpatched code (deferred async handler leaves stale text after
+  `await fireEvent.press`; fake-timer cleanup rejects with the timeout error instead
+  of `waitFor was aborted by cleanup`; the cross-test isolation probe observes the
+  next test's 50 ms effect timer being burned by the leaked loop). Restoring the
+  patch returns the suite to green.
+
+Known validation gaps:
+
+- Did not run `yarn validate:examples`, `yarn docs:check`, the website/experiments-app
+  validation, or `yarn test:codemods`; this change touches only `src/` async
+  internals and adds a test, with no public API or docs change.
+- Did not run the Babel `yarn build:js` step separately; Jest compiles the changed
+  files through Babel and `yarn build:ts` validates the TypeScript output.
+- The repository `refs/` submodules are not initialized in this environment, so
+  upstream reference sources were not consulted; behavior was verified against the
+  installed `react` 19.3 / `jest` 30 / `test-renderer` 1.3 runtime and the repo's
+  own test suite.
